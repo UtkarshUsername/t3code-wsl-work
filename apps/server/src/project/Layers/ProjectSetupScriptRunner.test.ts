@@ -1,62 +1,69 @@
-import { Effect, Layer, Stream } from "effect";
+import { ProjectId, type OrchestrationProject } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import { describe, expect, it, vi } from "vitest";
-import type { OrchestrationReadModel } from "@t3tools/contracts";
 
-import { OrchestrationEngineService } from "../../orchestration/Services/OrchestrationEngine.ts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ProjectionSnapshotQuery } from "../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { TerminalManager } from "../../terminal/Services/Manager.ts";
 import { ProjectSetupScriptRunner } from "../Services/ProjectSetupScriptRunner.ts";
 import { ProjectSetupScriptRunnerLive } from "./ProjectSetupScriptRunner.ts";
+import * as ProcessRunner from "../../processRunner.ts";
 
-const emptySnapshot = (
-  scripts: OrchestrationReadModel["projects"][number]["scripts"],
-): OrchestrationReadModel =>
-  ({
-    snapshotSequence: 1,
-    updatedAt: "2026-01-01T00:00:00.000Z",
-    projects: [
-      {
-        id: "project-1",
-        title: "Project",
-        workspaceRoot: "/repo/project",
-        defaultModelSelection: null,
-        scripts,
-        createdAt: "2026-01-01T00:00:00.000Z",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-        deletedAt: null,
-      },
-    ],
-    threads: [],
-    providerSessions: [],
-    providerStatuses: [],
-    pendingApprovals: [],
-    latestTurnByThreadId: {},
-  }) as unknown as OrchestrationReadModel;
+const makeProject = (scripts: OrchestrationProject["scripts"]): OrchestrationProject => ({
+  id: ProjectId.make("project-1"),
+  title: "Project",
+  workspaceRoot: "/repo/project",
+  defaultModelSelection: null,
+  scripts,
+  createdAt: "2026-01-01T00:00:00.000Z",
+  updatedAt: "2026-01-01T00:00:00.000Z",
+  deletedAt: null,
+});
+
+const makeProjectionSnapshotQueryLayer = (project: OrchestrationProject) =>
+  Layer.succeed(ProjectionSnapshotQuery, {
+    getCommandReadModel: () => Effect.die("unused"),
+    getSnapshot: () => Effect.die("unused"),
+    getShellSnapshot: () => Effect.die("unused"),
+    getArchivedShellSnapshot: () => Effect.die("unused"),
+    getSnapshotSequence: () => Effect.succeed({ snapshotSequence: 1 }),
+    getCounts: () => Effect.die("unused"),
+    getActiveProjectByWorkspaceRoot: (workspaceRoot) =>
+      Effect.succeed(
+        workspaceRoot === project.workspaceRoot ? Option.some(project) : Option.none(),
+      ),
+    getProjectShellById: (projectId) =>
+      Effect.succeed(projectId === project.id ? Option.some(project) : Option.none()),
+    getFirstActiveThreadIdByProjectId: () => Effect.die("unused"),
+    getThreadCheckpointContext: () => Effect.die("unused"),
+    getFullThreadDiffContext: () => Effect.die("unused"),
+    getThreadShellById: () => Effect.die("unused"),
+    getThreadDetailById: () => Effect.die("unused"),
+  });
 
 describe("ProjectSetupScriptRunner", () => {
   it("returns no-script when no setup script exists", async () => {
     const open = vi.fn();
     const write = vi.fn();
+    const project = makeProject([]);
     const runner = await Effect.runPromise(
       Effect.service(ProjectSetupScriptRunner).pipe(
         Effect.provide(
           ProjectSetupScriptRunnerLive.pipe(
-            Layer.provideMerge(
-              Layer.succeed(OrchestrationEngineService, {
-                getReadModel: () => Effect.succeed(emptySnapshot([])),
-                readEvents: () => Stream.empty,
-                dispatch: () => Effect.die(new Error("unused")),
-                streamDomainEvents: Stream.empty,
-              }),
-            ),
+            Layer.provideMerge(makeProjectionSnapshotQueryLayer(project)),
             Layer.provideMerge(
               Layer.succeed(TerminalManager, {
                 open,
+                attachStream: () => Effect.die(new Error("unused")),
                 write,
                 resize: () => Effect.void,
                 clear: () => Effect.void,
                 restart: () => Effect.die(new Error("unused")),
                 close: () => Effect.void,
                 subscribe: () => Effect.succeed(() => undefined),
+                subscribeMetadata: () => Effect.succeed(() => undefined),
               }),
             ),
           ),
@@ -65,11 +72,13 @@ describe("ProjectSetupScriptRunner", () => {
     );
 
     const result = await Effect.runPromise(
-      runner.runForThread({
-        threadId: "thread-1",
-        projectId: "project-1",
-        worktreePath: "/repo/worktrees/a",
-      }),
+      runner
+        .runForThread({
+          threadId: "thread-1",
+          projectId: "project-1",
+          worktreePath: "/repo/worktrees/a",
+        })
+        .pipe(Effect.provide(ProcessRunner.layer.pipe(Layer.provide(NodeServices.layer)))),
     );
 
     expect(result).toEqual({ status: "no-script" });
@@ -89,42 +98,36 @@ describe("ProjectSetupScriptRunner", () => {
         history: "",
         exitCode: null,
         exitSignal: null,
+        label: "setup-setup",
         updatedAt: "2026-01-01T00:00:00.000Z",
       }),
     );
     const write = vi.fn(() => Effect.void);
+    const project = makeProject([
+      {
+        id: "setup",
+        name: "Setup",
+        command: "bun install",
+        icon: "configure",
+        runOnWorktreeCreate: true,
+      },
+    ]);
     const runner = await Effect.runPromise(
       Effect.service(ProjectSetupScriptRunner).pipe(
         Effect.provide(
           ProjectSetupScriptRunnerLive.pipe(
-            Layer.provideMerge(
-              Layer.succeed(OrchestrationEngineService, {
-                getReadModel: () =>
-                  Effect.succeed(
-                    emptySnapshot([
-                      {
-                        id: "setup",
-                        name: "Setup",
-                        command: "bun install",
-                        icon: "configure",
-                        runOnWorktreeCreate: true,
-                      },
-                    ]),
-                  ),
-                readEvents: () => Stream.empty,
-                dispatch: () => Effect.die(new Error("unused")),
-                streamDomainEvents: Stream.empty,
-              }),
-            ),
+            Layer.provideMerge(makeProjectionSnapshotQueryLayer(project)),
             Layer.provideMerge(
               Layer.succeed(TerminalManager, {
                 open,
+                attachStream: () => Effect.die(new Error("unused")),
                 write,
                 resize: () => Effect.void,
                 clear: () => Effect.void,
                 restart: () => Effect.die(new Error("unused")),
                 close: () => Effect.void,
                 subscribe: () => Effect.succeed(() => undefined),
+                subscribeMetadata: () => Effect.succeed(() => undefined),
               }),
             ),
           ),
@@ -133,11 +136,13 @@ describe("ProjectSetupScriptRunner", () => {
     );
 
     const result = await Effect.runPromise(
-      runner.runForThread({
-        threadId: "thread-1",
-        projectCwd: "/repo/project",
-        worktreePath: "/repo/worktrees/a",
-      }),
+      runner
+        .runForThread({
+          threadId: "thread-1",
+          projectCwd: "/repo/project",
+          worktreePath: "/repo/worktrees/a",
+        })
+        .pipe(Effect.provide(ProcessRunner.layer.pipe(Layer.provide(NodeServices.layer)))),
     );
 
     expect(result).toEqual({
